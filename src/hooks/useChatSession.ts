@@ -11,6 +11,12 @@
  * await 之后直接读「当前活的」响应式代理对象;React 里函数作用域捕获的是发起时刻的
  * 快照,不会随后续 setState 自动更新。改用 stoppedIdsRef(Set)同步记录被手动停止/
  * 会话复位的消息 id,await 之后查表判断,不依赖读取 state 快照。
+ *
+ * ⭐ 阶段 3 必读 —— 这份文件示范了 React 项目里最重要的架构习惯:
+ *   “页面组件只负责画界面,所有业务状态与流程都放进一个自定义 Hook”。
+ *   Vue 里你可能把一堆 ref 直接写在 <script setup> 里也能跑,React 里这么做会很痛,
+ *   因为任何 state 变化都会重跑整个函数(包括模板部分),所以必须把“状态域”拆干净。
+ *   这个模式常见叫法:容器/展示分离、逻辑下沉、`useXxx` 状态机 Hook。
  */
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { sendChatMessage, DRILL_MODE } from '@/services/agentService';
@@ -63,11 +69,22 @@ export type UseChatSessionResult = {
 };
 
 export function useChatSession(): UseChatSessionResult {
+  /**
+   * 【要驱动界面的 → state】三个 useState:
+   * - 泛型 `<ChatMessage[]>` 写在 useState 上,后面所有 setMessages 都会被 TS 检查
+   * - ❗ messages/append 等一律返回新数组,绝不用 push/splice 原地改(见顶部迁移纪律)
+   */
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
+  /** 常量就不必用 state 了 —— 它永远不会变,也不需触发重渲染 */
   const anchorTime = DEFAULT_ANCHOR;
 
+  /**
+   * 【不驱动界面的 → ref】三个 useRef,它们共同解决一个 React 经典难题:
+   * “异步回调里读到的是发起时刻的快照”,直接读 state 会拿到旧值,
+   * 而 ref.current 永远是最新的,且不引发重渲染 —— 适合存序号/集合/计数器。
+   */
   const msgSeqRef = useRef(0);
   /** 会话序号:每次「返回首页」就地复位时 +1,在途请求据此判断自己是否已属于被丢弃的旧会话 */
   const sessionSeqRef = useRef(0);
@@ -76,6 +93,10 @@ export function useChatSession(): UseChatSessionResult {
 
   const { typeMarkdown, stopTyping } = useTypewriterStream();
 
+  /**
+   * useMemo ≡ Vue 的 computed:“从现有 state 派生出来的值”,不单独存一份 state。
+   * 这是新手最常见的架构问题:能派生的就别存。存了就要手动同步,容易出不一致。
+   */
   const scrollAnimated = useMemo(() => !messages.some((m) => m.status === 'streaming'), [messages]);
 
   const scrollToBottomFnRef = useRef<(() => void) | null>(null);
@@ -92,6 +113,13 @@ export function useChatSession(): UseChatSessionResult {
     return `m_${Date.now()}_${msgSeqRef.current}`;
   }, []);
 
+  /**
+   * ⭐ 本文件最重要的一行:不可变更新的统一入口。
+   * - `setMessages(prev => …)` 函数式写法: prev 是“最新”的列表,不依赖当前闭包里的 messages
+   * - `.map` 时:不是目标就**直接返回原对象**(保持引用不变),是目标就 `{...m, …}` 浅拷贝一份新的
+   *   → React 靠“引用是否相等”判断要不要重渲染子树,引用不变的 MessageItem 就能跳过渲染
+   * - ❗ 如果写成 `messages.find(...).status = 'done'`,React 看不出任何变化,界面不会更新。
+   */
   const patchMessage = useCallback((msgId: string, patch: (m: ChatMessage) => ChatMessage) => {
     setMessages((prev) => prev.map((m) => (m.id !== msgId ? m : patch(m))));
   }, []);
@@ -131,6 +159,9 @@ export function useChatSession(): UseChatSessionResult {
       // 1. 插入用户消息与助手思考态占位
       const userMsgId = genId();
       const assistantMsgId = genId();
+      // 【追加到列表】`[...prev, a, b]` 就是 React 版的 push:用展开运算符造新数组。
+      // 两条消息一次 setMessages 加进去,而不是连调两次 —— React 18+ 会自动批量,
+      // 但写成一个更新函数语义更清楚,也方便单测。
       setMessages((prev) => [
         ...prev,
         { id: userMsgId, role: 'user', text },
@@ -139,6 +170,8 @@ export function useChatSession(): UseChatSessionResult {
       scrollToBottom();
 
       // 2. 思考态 ~600ms,同时并行请求
+      // Promise.all 让“假思考动画”和“真请求”并行跑,两者都完才继续 ——
+      // 在 await 之后读任何 state 都是旧快照,所以下面靠 sessionSeqRef / stoppedIdsRef 判断。
       const [res] = await Promise.all([sendChatMessage({ text, anchorTime }), sleep(600)]);
 
       // 用户在等待期间已手动停止思考,或已返回首页(会话已复位):丢弃本次响应
@@ -224,6 +257,10 @@ export function useChatSession(): UseChatSessionResult {
   const onStop = useCallback(
     (msgId: string) => {
       let currentStatus: ChatMessage['status'];
+      // 想在事件函数里“读一下当前 state 的最新值”,React 没有直接 API。
+      // 这里利用“setMessages 的 updater 会被同步拿到最新 prev”的特性偷读一次,
+      // 然后原样返回 prev(不产生任何变更)。可读性一般,但胜在可靠。
+      // 日常更推荐的是:把这类值也存一份到 ref,或直接靠 useEffect 依赖驱动。
       setMessages((prev) => {
         const target = prev.find((m) => m.id === msgId);
         currentStatus = target?.status;
@@ -265,6 +302,8 @@ export function useChatSession(): UseChatSessionResult {
     setSending(false);
   }, [messages.length, stopTyping]);
 
+  // 【对外接口】hook 最后把“状态 + 事件处理函数”打包返回,页面组件解构即用。
+  // 把返回结构先写成 UseChatSessionResult 类型(见文件上方),就相当于一份可编译的文档。
   return {
     messages,
     inputText,

@@ -6,6 +6,11 @@
  * - 底部输入区:TextInput + 发送按钮(发送期间禁用连点)
  * - 页面状态机全部收敛在 useChatSession()(见 hooks/useChatSession.ts),本文件只负责渲染与滚动指令注入
  * - 图表/地图卡片此处先走 MessageItem 的 renderChart/renderLocation 缺省占位分支,Phase 5/6 补齐
+ *
+ * ⭐ 阶段 3 看这份文件只要拿一个东西:“页面组件应该多空”。
+ *   全文几乎找不到 useState —— 状态全在 useChatSession() 里,本组件只做三件事:
+ *   调 hook 拿数据 → 画 JSX → 把 ref/命令式操作(滚动)注回去。
+ *   养成这个习惯,后面无论 Vue 还是 React,项目都不会差。
  */
 import { useEffect, useRef } from 'react';
 import {
@@ -40,11 +45,23 @@ const DEMO_CARDS = [
 ];
 
 export default function ChatScreen() {
+  // 顶部一排 Hook 调用就是这个组件的“依赖清单”。
+  // ❗ Hooks 规则第一条:必须在函数顶层调用,不能放在 if/for/三元里 ——
+  //   因为 React 靠“调用顺序”把每次渲染的 hook 状态对上号。
+  /** 安全区高度(刘海屏/底部尾条),对应 uni-app 里自己算 statusBarHeight 的那堆代码 */
   const insets = useSafeAreaInsets();
-  // RN 0.88 起 ScrollView 为函数组件,ref 类型是 ScrollViewInstance(命令式方法定义在上面),
-  // 不再是旧的 class 组件实例类型,用 useRef<ScrollView> 会报 scrollToEnd 不存在
+  /**
+   * useRef 存的是“组件实例上的一个盒子”,改 .current 不会重渲染。
+   * RN 0.88 起 ScrollView 为函数组件,ref 类型是 ScrollViewInstance(命令式方法定义在上面),
+   * 不再是旧的 class 组件实例类型,用 useRef<ScrollView> 会报 scrollToEnd 不存在
+   */
   const scrollRef = useRef<ScrollViewInstance>(null);
 
+  /**
+   * ⭐ 页面唯一的“数据 + 事件”来源:从自定义 Hook 一次性解构。
+   * 看到这一行就能知道整个页面有哪些状态、支持哪些交互 —— 这就是把逻辑下沉到 hook 的好处。
+   * 注意 setInputText 也被传下去了,因为输入框是“受控组件”(下面 TextInput 那段)。
+   */
   const {
     messages,
     inputText,
@@ -62,6 +79,8 @@ export default function ChatScreen() {
 
   // 挂载后注册滚动指令给 hook(不可在 render 阶段访问 ref,React Compiler 严格规则),
   // 之后 hook 内部通过该回调间接调用 scrollToEnd,不依赖重渲染
+  // ⭐ 这个 useEffect 依赖 [registerScrollToBottom],含义是“只在函数身份变化时重注一次”。
+  //   对比 Vue:这就是 onMounted 里干的事,React 靠 useEffect + 依赖数组表达。
   useEffect(() => {
     registerScrollToBottom(() => {
       scrollRef.current?.scrollToEnd({ animated: true });
@@ -99,6 +118,8 @@ export default function ChatScreen() {
         style={styles.chatScroll}
         contentContainerStyle={styles.chatScrollContent}
         keyboardShouldPersistTaps="handled">
+        {/* ⭐ 整块内容的“空态/列表”切换就是三元表达式: `条件 ? A : B`,
+            等价于 v-if / v-else。JSX 里一切皆表达式,所以你能在 return 里写 if/for 的替代物。 */}
         {messages.length === 0 ? (
           <View style={styles.welcome}>
             <LinearGradient
@@ -118,9 +139,14 @@ export default function ChatScreen() {
               <Text style={styles.modeTipValue}>{drillModeLabel}</Text>
             </View>
             <View style={styles.demoCards}>
+              {/* 静态数组 + map 渲染:DEMO_CARDS 是模块常量(写在组件外面),
+                  不会随重渲染重建,也不占 state —— 固定数据就该这么放。 */}
               {DEMO_CARDS.map((card, index) => (
                 <Pressable
                   key={index}
+                  // `void sendMessage(...)` :sendMessage 是 async 函数,返回 Promise,
+                  // 事件回调不 await 它 —— 前面加 void 是显式告知“我故意丢弃这个 Promise”,
+                  // 也是绕过 eslint 的 no-floating-promises 规则。
                   onPress={() => void sendMessage(card.prompt)}
                   style={({ pressed }) => [styles.demoCard, pressed && styles.demoCardPressed]}>
                   <Text style={styles.demoCardIcon}>{card.icon}</Text>
@@ -134,14 +160,22 @@ export default function ChatScreen() {
           </View>
         ) : (
           <View style={styles.messageList}>
+            {/* 列表 key 用业务 id(msg.id)而不是 index —— 消息列表会不断追加/修改,
+                用 index 当 key 会让 React 把旧节点错认成新节点。 */}
             {messages.map((msg) => (
               <MessageItem
                 key={msg.id}
                 message={msg}
+                // 下面几个箭头函数都是“内联创建的回调”。对初学者来说这是最直接的写法;
+                // 想进阶就思考一下:父组件每次重渲染都会新建这些函数 → 子组件拿到的 prop 变了
+                // → 子组件跟着重渲染。这就是 React 性能优化要上 React.memo / useCallback 的原因。
                 onStop={() => onStop(msg.id)}
                 onChipSelect={onChipSelect}
+                // 用闭包把 msg.id 绑进去,对应 Vue 的 @stop="onStop(msg.id)"
                 onChartAsk={onChartAsk}
                 onChartActivate={(blockIndex) => onChartActivate(msg.id, blockIndex)}
+                // ⭐ render prop(渲染插槽):父组件把一个“返回 JSX 的函数”传下去,
+                //   子组件在合适位置调用它 —— React 版的具名插槽 + 作用域插槽。
                 renderChart={(block: RenderBlock, blockIndex: number, anchor?: string) => (
                   <DrillChartCard
                     chart={block as ChartBlockData}
@@ -164,6 +198,10 @@ export default function ChatScreen() {
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         keyboardVerticalOffset={Platform.OS === 'ios' ? insets.top : 0}>
         <View style={[styles.inputBar, { paddingBottom: rp(18) + insets.bottom }]}>
+          {/* ⭐ React 没有 v-model!输入框是“受控组件”:
+              value 从 state 来,onChangeText 把输入写回 state,一往一来形成同步。
+              好处是输入内容随时可用于校验/禁用按钮(下面 disabled 就直接读了 inputText)。
+              代价是每敲一个字都会重渲染本组件 —— RN 里这种量级没问题。 */}
           <TextInput
             value={inputText}
             onChangeText={setInputText}
@@ -177,6 +215,8 @@ export default function ChatScreen() {
           />
           <Pressable
             onPress={() => void sendMessage(inputText)}
+            // disabled 是一个“从 state 算出来的表达式”,不是另一个 state ——
+            // 能派生的就别存,这样永远不会出现“锁忘了释放”。
             disabled={sending || !inputText.trim()}
             style={({ pressed }) => [
               styles.sendBtn,

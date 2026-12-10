@@ -7,6 +7,10 @@
  * - 下钻交付方式自适应:chart block 带 details 走同步状态机(数据已预置),否则走异步明细接口版
  * - 异步下钻请求期间的局部 Loading 遮罩由 EChartCard 内部承担,本组件只透传 loading
  * - 底部"让 Agent 解读当前数据"追问入口
+ *
+ * ⭐ 阶段 4 看三点:① 如何安全地同时调两个同构 hook(Hooks 规则);
+ *   ② 重计算量派生数据放 useMemo、轻派生数据直接一个 IIFE —— 都不应存成 state;
+ *   ③ 一个组件如何把“数据层级”与“是否挂载实例(active)”分开控制。
  */
 import { useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
@@ -54,6 +58,12 @@ export function DrillChartCard({ chart, anchorTime = '', active = false, onAsk, 
 
   /** 当前层级数据 */
   const stackTop = drillStack[drillStack.length - 1].data;
+  /**
+   * 下面四个都是“从 state/props 算出来的值”,直接写 const 就好。
+   * ❗ 新手常见错误是把这类值也存进 useState,然后要写一堆 useEffect 去同步它。
+   * `!!stackTop.drillable` 的双感叹号是把任意值强制转成真/假布尔,
+   * 因为 `&&` 左侧为 0/'' 时会直接渲染出那个值(界面就会出现一个 0)。
+   */
   /** 当前层级是否允许下钻 */
   const currentDrillable = !!stackTop.drillable;
   /** 下钻提示:内联模式明确标注零请求,便于两种模式直观对比 */
@@ -79,7 +89,15 @@ export function DrillChartCard({ chart, anchorTime = '', active = false, onAsk, 
   /** 图表高度:折线图略高以容纳图例 */
   const chartHeight = isBar ? 300 : 320;
 
-  /** 根据当前层级数据构建 echarts option(每次生成新引用,触发 notMerge 整体重设) */
+  /**
+   * 根据当前层级数据构建 echarts option(每次生成新引用,触发 notMerge 整体重设)
+   * ⭐ useMemo 的两个使用场景(本文件同时命中两个,很典型):
+   *   1) 昂贵计算:整个 option 对象拼装配色/轴/系列,不必每次重渲染都重算
+   *   2) **保持引用稳定以驱动下游逻辑**:EChartCard 就是靠“option 引用变了没”
+   *      来决定要不要 dispose+init,这里用 useMemo 就是业务语义的一部分,不是纯性能优化。
+   *   记住这个区分:Vue 的 computed 自动做完了这两件事,React 需要你手动决定谁进 useMemo。
+   *   末尾的 [stackTop] 依赖就是“什么时候重算”:层级切换 → 新引用 → 新 option。
+   */
   const echartsOption = useMemo<Record<string, unknown>>(() => {
     const data = stackTop;
 
@@ -160,7 +178,12 @@ export function DrillChartCard({ chart, anchorTime = '', active = false, onAsk, 
     // stackTop 引用变化(层级切换)时才重新生成 option,触发 EChartCard 的 dispose+init
   }, [stackTop]);
 
-  /** 摘要栏文本:折线图点击数据点 / 叶子节点选中提示 */
+  /**
+   * 摘要栏文本:折线图点击数据点 / 叶子节点选中提示
+   * ⭐ 这个“定义完立即执行”的写法叫 IIFE。用它是因为 JSX 里不方便写多行 if/else。
+   * 为什么不用 useMemo? 拼接两个字符串太便宜,缓存反而是负收益。
+   * 经验法则:重计算 → useMemo;轻派生 → 直接算。
+   */
   const summaryText = (() => {
     if (lineSummary) {
       const parts = lineSummary.items.map((it) => `${it.name} ${it.value}${stackTop.unit || ''}`);
@@ -174,6 +197,9 @@ export function DrillChartCard({ chart, anchorTime = '', active = false, onAsk, 
 
   /**
    * 点击事件处理:将 dataIndex 映射回当前层级原始业务对象
+   * 这里用 function 声明而不包 useCallback:因为传给 EChartCard 后,
+   * EChartCard 已把 onItemClick 排除在 effect 依赖之外(见那个文件的注释)。
+   * 需要进依赖数组的场景(如传给 React.memo 子组件)才必须 useCallback 包。
    */
   function handleItemClick(params: ChartClickParams) {
     const data = stackTop;
@@ -212,6 +238,8 @@ export function DrillChartCard({ chart, anchorTime = '', active = false, onAsk, 
       <View style={styles.cardHead}>
         <View style={styles.cardTitleRow}>
           <Text style={styles.cardTitle}>{stackTop.title}</Text>
+          {/* `!!值 && <JSX/>`:先转布尔再短路,避免空字符串/0 被直接渲染到界面上,
+              这是 React 里“有值才显示一个标签”的固定句式 */}
           {!!stackTop.unit && <Text style={styles.unitTag}>{stackTop.unit}</Text>}
         </View>
         {isBar && currentDrillable && stackTop.level === 0 && <Text style={styles.drillTip}>{drillTip}</Text>}
@@ -225,6 +253,9 @@ export function DrillChartCard({ chart, anchorTime = '', active = false, onAsk, 
           </Pressable>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.crumbScroll}>
             <View style={styles.crumbList}>
+              {/* 面包屑是一个“索引型列表”:因为层级不会重排,
+                  用 index 当 key 在这里是可接受的(对比 MessageItem 里特意用 msg.id)。
+                  最后一项样式切换也是 `条件 && 样式对象` 拼进数组。 */}
               {drillStack.map((node, index) => (
                 <View key={index} style={styles.crumbRow}>
                   <Pressable onPress={() => jumpToLevel(index)}>
@@ -240,7 +271,11 @@ export function DrillChartCard({ chart, anchorTime = '', active = false, onAsk, 
         </View>
       )}
 
-      {/* 主体:占位卡片 / 活跃图表 */}
+      {/* 主体:占位卡片 / 活跃图表
+          ⭐ 这段三元是“性能控制靠渲染,不靠样式”的例子:
+          历史图表不挂载 ECharts 实例,而是画一个可点击的占位卡片 ——
+          因为只要不进入这个分支,EChartCard 就不会被创建,内存也就不会涨。
+          下面那个 `layout={LinearTransition}` 是“布局动画”:面包屑增删导致位置变化时自动补间。 */}
       <View style={styles.cardBody}>
         {!active ? (
           <Pressable onPress={onActivate} style={({ pressed }) => [styles.lazyPlaceholder, pressed && styles.lazyPressed]}>

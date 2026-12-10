@@ -6,12 +6,21 @@
  * 不依赖调用方注入(与 mapLauncher 的 ui 注入模式不同,ActionSheet 因为依赖
  * 原生交互栈必须由组件树里的 useActionSheet() 提供,Toast 只是普通 setState,
  * 可以走这种更轻的单例模式)。
+ *
+ * ⭐ 阶段 2 重看这里两个点:
+ *   1) useEffect 的「返回值是清理函数」—— 组件卸载时 React 自动调它,用来对称地
+ *      反注册/清定时器。Vue 里你写 onMounted/onUnmounted 两个钩子,React 里只写一个 effect。
+ *   2) 「不渲染任何东西」就直接 `return null`,不需要 v-if,也不需要隐藏样式。
  */
 import { useEffect, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 
 type ToastListener = (message: string) => void;
 
+/**
+ * 模块级变量 = 全局单例(整个应用只有一份,因为 ES module 只会执行一次)。
+ * 这个写法在 React 项目里很常见:用模块变量打通“组件树外”的命令式调用。
+ */
 let activeListener: ToastListener | null = null;
 let hideTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -34,8 +43,15 @@ export function showToast(message: string, durationMs = 2000) {
  * 用 pointerEvents="none" 的浮层,不拦截下方点击。
  */
 export function ToastHost() {
+  // 唯一的状态就是一个字符串:空串 = 不显示。简单组件常常就这么一两个 state。
   const [message, setMessage] = useState('');
 
+  /**
+   * 依赖数组为空 [] → 只在挂载后执行一次。
+   * 执行内容:把“如何渲染”注册到模块变量上,供树外的 showToast() 调用。
+   * return 的函数 → 卸载时执行(反注册 + 清定时器),避免向已卸载组件 setState。
+   * ❗ Vue 对照:onMounted(fn) + onUnmounted(fn) 两个钩子 ≡ React 一个 useEffect 的“前/后”。
+   */
   useEffect(() => {
     activeListener = (msg) => setMessage(msg);
     return () => {
@@ -44,6 +60,7 @@ export function ToastHost() {
     };
   }, []);
 
+  // 早退渲染:无需展示时直接返回 null(比渲染一个 opacity:0 的节点更便宜)
   if (!message) return null;
   return (
     <View pointerEvents="none" style={styles.wrapper}>

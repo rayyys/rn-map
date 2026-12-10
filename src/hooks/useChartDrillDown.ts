@@ -12,6 +12,10 @@
  * - cacheMap 用 useRef(new Map()) 而非 useState——纯查表缓存,不需要触发重渲染,
  *   误用 state 会导致每次下钻命中缓存也白白重渲染一次
  * - uni.showToast → 全局单例 showToast()
+ *
+ * ⭐ 阶段 4 读这份文件的重点不是业务,是“一个状态机 hook 应该长什么样”:
+ *   state(要重渲染的) + ref(不要重渲染的) + useCallback(动作) + return(对外 API)。
+ *   把它当一个模板背下来,以后自己写 hook 直接抄。
  */
 import { useCallback, useRef, useState } from 'react';
 import { getChartDrillDownDetail } from '@/services/agentService';
@@ -48,7 +52,12 @@ export function useChartDrillDown(
   chartBlock: ChartBlockData,
   getAnchorTime: () => string
 ): UseChartDrillDownResult {
-  /** 层级栈 */
+  /**
+   * 层级栈
+   * ⭐ useState 的初始值只在**首次挂载**时生效,后续重渲染不会重新计算。
+   * 所以这里用 chartBlock 造初始栈是安全的;但如果以后 chartBlock 会变,
+   * 就得额外写一个 useEffect([chartBlock]) 去重置它 —— 这是 React 另一个常见坑。
+   */
   const [drillStack, setDrillStack] = useState<DrillStackNode[]>([
     { level: 0, title: chartBlock.title, parentId: null, data: chartBlock },
   ]);
@@ -60,11 +69,17 @@ export function useChartDrillDown(
   const [selectedItem, setSelectedItem] = useState<ChartDataItem | null>(null);
 
   /** 当前层级视图数据 */
+  // 注意这个“返回值而非直接返回值”的小函数:因为 drillStack 会变,所以它必须进依赖数组。
   const currentLevel = useCallback(() => drillStack[drillStack.length - 1], [drillStack]);
 
   /**
    * 下钻:校验 hasChildren,查询缓存或明细接口,成功后压栈
    * @param clickedItem 被点击的业务数据对象(series[0].data[index])
+   *
+   * ⭐ 看一下末尾的依赖数组 [chartBlock.chartId, currentLevel, getAnchorTime, loading]:
+   *   函数体里用了谁,就要依赖谁。loading 在依赖里 → 每次 loading 变会重建 drillDown,
+   *   从而不会用“旧 lock 值”做判断。代价是函数身份会变(所以适合用在事件回调,
+   *   不适合当 React.memo 子组件的 prop 长期不变使用)。
    */
   const drillDown = useCallback(
     async (clickedItem: ChartDataItem): Promise<boolean> => {
@@ -82,6 +97,8 @@ export function useChartDrillDown(
 
       setLoading(true);
       try {
+        // 先查缓存再发请求 —— 命中就直接用,不走网络。注意读写都是 .current:
+        // 因为它是 ref,改了不会重渲染,也不应重渲染。
         let detail = cacheMapRef.current.get(cacheKey);
         if (!detail) {
           detail = await getChartDrillDownDetail({
@@ -92,6 +109,7 @@ export function useChartDrillDown(
           });
           cacheMapRef.current.set(cacheKey, detail);
         }
+        // 压栈 = 不可变追加(prev => [...prev, 新节点]);`detail!` 的 ! 是 TS “我保证不为空”断言
         setDrillStack((prev) => [
           ...prev,
           { level: detail!.level ?? targetLevel, title: detail!.title, parentId: clickedItem.id, data: detail! },
@@ -103,6 +121,8 @@ export function useChartDrillDown(
         showToast('明细加载失败,请重试');
         return false;
       } finally {
+        // 成败都释锁 —— 把副作用收束到 finally,就不会出现“卡住不能点”的锁泄漏。
+        // React 18 下多次 setState 会自动批量合并,不必担心多一个 set 就重渲染两次。
         setLoading(false);
       }
     },
@@ -117,6 +137,8 @@ export function useChartDrillDown(
     (index: number) => {
       if (loading) return;
       if (index < 0 || index >= drillStack.length - 1) return;
+      // 弹栈 = slice 造新数组。❗ 绝不写 drillStack.splice(...):
+      // 原地改了一个 state 里的数组,引用没变 → React 认不出变化 → 界面不更新。
       setDrillStack((prev) => prev.slice(0, index + 1));
       setSelectedItem(null);
     },
@@ -126,6 +148,8 @@ export function useChartDrillDown(
   /** 快捷返回上一级 */
   const goBack = useCallback(() => {
     if (loading) return;
+    // `prev.length > 1 ? prev.slice(0, -1) : prev` —— 不能退到空栈时,**直接返回原引用**。
+    // 返回原引用是有意为之:React 发现 state 未变会跳过这次重渲染。
     setDrillStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
     setSelectedItem(null);
   }, [loading]);
