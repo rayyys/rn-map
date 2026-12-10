@@ -63,3 +63,28 @@ export const Spacing = {
 
 export const BottomTabInset = Platform.select({ ios: 50, android: 80 }) ?? 0;
 export const MaxContentWidth = 800;
+
+/**
+ * mapdemo2 主色板(独立导出,不塞进 Colors.light/dark,避免与模板已有引用冲突)
+ * 数值逐条核对自 mapdemo2/src/components/chat/MarkdownBlock.vue、
+ * EmbeddedMapCard.vue 等文件的 SCSS 硬编码色值,详见方案文档 Phase 3
+ */
+export const BrandColors = {
+  primary: '#4C6FFF',
+  primaryDark: '#3B5BE8',
+  primaryLight: '#6E85FF',
+  primarySoft: '#F0F5FF',
+  primaryBorder: '#C9D8FF',
+  primaryActive: '#DCE5FF',
+  leafBar: '#A9C4FF',
+  markerRed: '#F53F3F',
+  textPrimary: '#1D2129',
+  textSecondary: '#86909C',
+  textBody: '#363B45',
+  textMuted: '#4E5969',
+  bg: '#F5F7FA',
+  card: '#ffffff',
+  inputBg: '#F2F3F5',
+  border: '#E3E6EA',
+  chipBg: '#F0F5FF',
+} as const;
